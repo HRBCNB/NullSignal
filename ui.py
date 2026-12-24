@@ -6,16 +6,21 @@ copyright:  Copyright (c) 2026 IYATT-yx.
             Licensed under the MIT License. See LICENSE file in the project root for full license information.
 """
 import os
+from queue import Empty, SimpleQueue
 import threading
 import tkinter as tk
 from tkinter import ttk
 from tkinter import messagebox
 import pystray
 
-from systemhotkey import *
+from systemhotkey import DEFAULT_HOTKEY, LEGACY_HOTKEY, SystemHotkey, formatHotkey
+from hotkeysettings import HotkeySettingsDialog
 from buildtime import buildTime
-from config import getIconPath
-from win32utils import verifyDriverFiles, executeBlackoutSequence
+from config import (
+    getIconPath, getAutoBlackoutOnLogon, setAutoBlackoutOnLogon,
+    getBlackoutHotkeys, setBlackoutHotkeys,
+)
+from win32utils import executeBlackoutSequence
 from powerchecker import fetchPowerRequests
 from systemtray import SystemTray
 
@@ -43,6 +48,17 @@ class NullSignalApp:
         self.root.rowconfigure(1, weight=1)
 
         self.isRunningBlackout = False
+        self.blackoutStopEvent = None
+        self.isQuitting = False
+        self.hotkeyEvents = SimpleQueue()
+        self.hotkeyPoll = None
+        self.registeredHotkeys = {}
+        self.hotkeyDialog = None
+        try:
+            self.blackoutHotkey, self.restoreHotkey = getBlackoutHotkeys()
+        except OSError as error:
+            self.blackoutHotkey = self.restoreHotkey = DEFAULT_HOTKEY
+            messagebox.showerror('快捷键设置', f'读取快捷键失败：{error}', parent=self.root)
 
         # 主界面
         self.initUi()
@@ -57,11 +73,97 @@ class NullSignalApp:
         if hidewindow:
             self.root.withdraw()
 
-        # 注册快捷键
-        self.hotkey = SystemHotkey(onTrigger=lambda: self.root.after(0, self.sleepButton.invoke))
-        registered = self.hotkey.start(modifiers=MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, vk=VK_A)
-        if not registered:
-            messagebox.showerror('快捷键注册失败', f'快捷键 Ctrl+Shift+Alt+A 注册失败（错误码: {self.hotkey.lastError}）')
+        error = self.applyHotkeys(self.blackoutHotkey, self.restoreHotkey)
+        if error:
+            messagebox.showerror('快捷键注册失败', error, parent=self.root)
+        elif hidewindow and self.isStartup.get() and self.autoBlackoutOnLogon.get():
+            self.root.after(0, self.startLogonBlackout)
+        self.hotkeyPoll = self.root.after(50, self.pollHotkeys)
+
+    def applyHotkeys(self, blackout, restore, *, save=False):
+        required = dict.fromkeys((blackout, restore))
+        added = {}
+        error = None
+        for shortcut in required:
+            if shortcut in self.registeredHotkeys:
+                continue
+            hook = SystemHotkey(onTrigger=lambda shortcut=shortcut: self.hotkeyEvents.put(shortcut))
+            if not hook.start(*shortcut):
+                error = f'无法注册 {formatHotkey(shortcut)}（Windows 错误 {hook.lastError}）。请换一个组合键。'
+                break
+            added[shortcut] = hook
+        if error is None and save:
+            try:
+                setBlackoutHotkeys(blackout, restore)
+            except OSError as exception:
+                error = f'保存快捷键失败：{exception}'
+        if error:
+            for hook in added.values():
+                hook.stop()
+            return error
+
+        if LEGACY_HOTKEY not in required:
+            required[LEGACY_HOTKEY] = None
+            if LEGACY_HOTKEY not in self.registeredHotkeys:
+                legacy = SystemHotkey(onTrigger=lambda: self.hotkeyEvents.put(LEGACY_HOTKEY))
+                if legacy.start(*LEGACY_HOTKEY):
+                    added[LEGACY_HOTKEY] = legacy
+
+        for shortcut, hook in self.registeredHotkeys.items():
+            if shortcut not in required:
+                hook.stop()
+        self.registeredHotkeys = {
+            shortcut: hook for shortcut, hook in self.registeredHotkeys.items() if shortcut in required
+        }
+        self.registeredHotkeys.update(added)
+        self.blackoutHotkey, self.restoreHotkey = blackout, restore
+        self.resetBlackoutButtons()
+        return None
+
+    def resetBlackoutButtons(self):
+        self.hardwareShortcut = None
+        if LEGACY_HOTKEY in self.registeredHotkeys and LEGACY_HOTKEY not in (self.blackoutHotkey, self.restoreHotkey):
+            self.hardwareShortcut = LEGACY_HOTKEY
+        label = '硬件黑屏'
+        if self.hardwareShortcut:
+            label += f' ({formatHotkey(self.hardwareShortcut)})'
+        self.hardwareButton.config(text=label, state=tk.NORMAL)
+        self.hangupButton.config(text=f'挂机黑屏 ({formatHotkey(self.blackoutHotkey)})', state=tk.NORMAL)
+
+    def pollHotkeys(self):
+        while True:
+            try:
+                shortcut = self.hotkeyEvents.get_nowait()
+            except Empty:
+                break
+            self.handleHotkey(shortcut)
+        self.hotkeyPoll = self.root.after(50, self.pollHotkeys)
+
+    def handleHotkey(self, shortcut):
+        if shortcut not in self.registeredHotkeys or self.isQuitting:
+            return
+        if self.hotkeyDialog is not None:
+            self.hotkeyDialog.capture(shortcut)
+            return
+        if self.isRunningBlackout:
+            if shortcut == self.restoreHotkey or (not self.gaming and shortcut == self.hardwareShortcut):
+                self.toggleBlackout()
+        elif shortcut == self.hardwareShortcut:
+            self.toggleBlackout(gaming=False)
+        elif shortcut == self.blackoutHotkey:
+            self.toggleBlackout()
+
+    def openHotkeySettings(self):
+        if self.isRunningBlackout or self.hotkeyDialog is not None:
+            return
+        self.hotkeyDialog = HotkeySettingsDialog(
+            self.root, self.blackoutHotkey, self.restoreHotkey,
+            onSave=lambda blackout, restore: self.applyHotkeys(blackout, restore, save=True),
+            onClose=self.closeHotkeySettings,
+        )
+
+    def closeHotkeySettings(self):
+        self.hotkeyDialog = None
 
     def setupWindowIcon(self):
         '''设置 Tkinter 窗口和任务栏图标'''
@@ -77,30 +179,47 @@ class NullSignalApp:
 
     def initSystemTray(self):
         enumList = [
-            pystray.MenuItem('触发硬件黑屏(Ctrl+Shift+Alt+A)', lambda icon, item: self.root.after(0, self.sleepButton.invoke)),
-            pystray.MenuItem('退出程序', lambda icon, item: self.quitApp())
+            pystray.MenuItem('硬件黑屏 / 恢复显示', lambda icon, item: self.root.after(0, self.hardwareButton.invoke)),
+            pystray.MenuItem('挂机黑屏 / 恢复内屏', lambda icon, item: self.root.after(0, self.hangupButton.invoke)),
+            pystray.MenuItem('退出程序', lambda icon, item: self.root.after(0, self.quitApp))
         ]
         self.systemTray = SystemTray(self.root, self.iconPath, self.fullName, enumList)
 
     def quitApp(self):
-        self.hotkey.stop()
+        self.isQuitting = True
+        if self.isRunningBlackout:
+            self.blackoutStopEvent.set()
+            return
+        if self.hotkeyPoll is not None:
+            self.root.after_cancel(self.hotkeyPoll)
+        for hook in self.registeredHotkeys.values():
+            hook.stop()
         if self.systemTray is not None:
             self.systemTray.stopSystemTray()
-        self.root.after(0, self.root.destroy)
+        self.root.destroy()
 
     def initUi(self):
         # 顶栏控制面板
         self.topPanel = ttk.Frame(self.root, padding=10)
         self.topPanel.grid(row=0, column=0, sticky='ew')
 
-        self.sleepButton = ttk.Button(self.topPanel, text=' 触发硬件黑屏(Ctrl+Shift+Alt+A) ', command=self.triggerBlackout)
-        self.sleepButton.pack(side=tk.LEFT, padx=5)
+        self.hardwareButton = ttk.Button(
+            self.topPanel, text='硬件黑屏', state=tk.DISABLED,
+            command=lambda: self.toggleBlackout(gaming=False)
+        )
+        self.hardwareButton.grid(row=0, column=0, padx=5, sticky='ew')
+        self.hangupButton = ttk.Button(
+            self.topPanel, text='挂机黑屏', state=tk.DISABLED,
+            command=self.toggleBlackout
+        )
+        self.hangupButton.grid(row=0, column=1, padx=5, sticky='ew')
+
+        self.hotkeySettingsButton = ttk.Button(self.topPanel, text='自定义快捷键', command=self.openHotkeySettings)
+        self.hotkeySettingsButton.grid(row=1, column=0, padx=5, pady=(6, 0), sticky='ew')
 
         self.refreshButton = ttk.Button(self.topPanel, text='刷新阻止程序', command=self.refreshBlockerStatus)
-        self.refreshButton.pack(side=tk.LEFT, padx=5)
-
-        self.statusLabel = ttk.Label(self.topPanel, text='就绪', foreground='gray')
-        self.statusLabel.pack(side=tk.RIGHT, padx=5)
+        self.refreshButton.grid(row=1, column=1, padx=5, pady=(6, 0), sticky='ew')
+        self.topPanel.columnconfigure((0, 1), weight=1)
 
         # 中央诊断显示区
         self.middlePanel = ttk.LabelFrame(self.root, text='阻止系统定时息屏的程序：', padding=10)
@@ -121,11 +240,40 @@ class NullSignalApp:
 
         isStartup, err = StartupManager.checkStartup()
         if err is not None:
-            messagebox.showerror("错误", f"检测开机自启动状态失败: {err}")
-            exit(1)
+            isStartup = False
+        try:
+            autoBlackout = getAutoBlackoutOnLogon()
+        except OSError as error:
+            autoBlackout = False
+            messagebox.showerror('错误', f'读取登录黑屏设置失败：{error}', parent=self.root)
         self.isStartup = tk.BooleanVar(value=isStartup)
         self.startupCheckbutton = ttk.Checkbutton(self.bottomPanel, text='开机自启动', variable=self.isStartup, command=self.toggleStartup)
-        self.startupCheckbutton.pack(side=tk.LEFT, padx=5)
+        self.startupCheckbutton.grid(row=0, column=0, sticky='w', padx=5)
+
+        self.autoBlackoutOnLogon = tk.BooleanVar(value=isStartup and autoBlackout)
+        self.autoBlackoutCheckbutton = ttk.Checkbutton(
+            self.bottomPanel, text='登录后自动关闭内屏', variable=self.autoBlackoutOnLogon,
+            command=self.toggleAutoBlackoutOnLogon,
+            state=tk.NORMAL if isStartup else tk.DISABLED,
+        )
+        self.autoBlackoutCheckbutton.grid(row=0, column=1, sticky='w', padx=5)
+
+        self.statusLabel = ttk.Label(self.bottomPanel, text='就绪', foreground='gray')
+        self.statusLabel.grid(row=1, column=0, columnspan=2, sticky='w', padx=5, pady=(6, 0))
+
+    def toggleAutoBlackoutOnLogon(self):
+        enabled = self.autoBlackoutOnLogon.get()
+        try:
+            setAutoBlackoutOnLogon(enabled)
+        except OSError as error:
+            self.autoBlackoutOnLogon.set(not enabled)
+            messagebox.showerror('错误', f'保存登录黑屏设置失败：{error}', parent=self.root)
+
+    def startLogonBlackout(self):
+        self.triggerBlackout(
+            startDelay=15, internalOnly=True,
+            delayMessage=f'15 秒后关闭内屏，按 {formatHotkey(self.restoreHotkey)} 取消',
+        )
 
     def toggleStartup(self):
         if self.isStartup.get():
@@ -138,28 +286,46 @@ class NullSignalApp:
             if err is not None:
                 self.isStartup.set(True)
                 messagebox.showerror("错误", f"取消开机自启动失败: {err}")
+            elif self.autoBlackoutOnLogon.get():
+                self.autoBlackoutOnLogon.set(False)
+                self.toggleAutoBlackoutOnLogon()
+        self.autoBlackoutCheckbutton.config(state=tk.NORMAL if self.isStartup.get() else tk.DISABLED)
 
-    def triggerBlackout(self):
-        '''立即启动黑屏序列'''
+    def toggleBlackout(self, *, gaming=True):
         if self.isRunningBlackout:
+            self.blackoutStopEvent.set()
+            self.hardwareButton.config(state=tk.DISABLED)
+            self.hangupButton.config(state=tk.DISABLED)
+        elif self.registeredHotkeys and self.hotkeyDialog is None:
+            self.triggerBlackout(gaming=gaming, startDelay=5 if gaming else 0)
+
+    def triggerBlackout(self, *, gaming=True, startDelay=0, delayMessage=None, internalOnly=False):
+        '''立即启动黑屏序列'''
+        if self.isRunningBlackout or not self.registeredHotkeys:
             return
 
-        filesOk, errText = verifyDriverFiles()
-        if not filesOk:
-            messagebox.showerror("驱动文件缺失", f"无法启动黑屏切换：\n{errText}\n\n使用 Nuitka 打包时请包含 --include-data-dir=usbmmidd_v2=usbmmidd_v2 参数。")
-            return
-
-        self.sleepButton.config(state=tk.DISABLED)
-        self.root.update_idletasks()
         self.isRunningBlackout = True
-        self.updateProgressText('正在初始化...', 'orange')
+        self.gaming = gaming
+        self.blackoutStopEvent = threading.Event()
+        active, other = (self.hangupButton, self.hardwareButton) if gaming else (self.hardwareButton, self.hangupButton)
+        other.config(state=tk.DISABLED)
+        restore = self.restoreHotkey if gaming else self.hardwareShortcut or self.restoreHotkey
+        active.config(text=f'恢复显示 ({formatHotkey(restore)})', state=tk.NORMAL)
+        if gaming and not internalOnly:
+            delayMessage = f'5 秒后挂机黑屏，按 {formatHotkey(restore)} 取消或恢复'
+        self.hotkeySettingsButton.config(state=tk.DISABLED)
+        self.statusLabel.config(text='正在初始化…', foreground='orange')
         
         executeBlackoutSequence(
             onProgressCallback=self.updateProgressText,
             onCompleteCallback=self.onBlackoutComplete,
-            onErrorCallback=self.onBlackoutError
+            onErrorCallback=self.onBlackoutError,
+            stopEvent=self.blackoutStopEvent,
+            gaming=gaming,
+            internalOnly=internalOnly,
+            startDelay=startDelay,
+            delayMessage=delayMessage,
         )
-        self.sleepButton.config(state=tk.NORMAL)
 
     def onBlackoutError(self, errorMsg):
         '''黑屏执行异常时的回调'''
@@ -170,11 +336,17 @@ class NullSignalApp:
 
     def resetUiState(self):
         self.isRunningBlackout = False
-        self.sleepButton.config(state=tk.NORMAL)
+        self.blackoutStopEvent = None
+        if self.isQuitting:
+            self.quitApp()
+            return
+        self.resetBlackoutButtons()
+        self.hotkeySettingsButton.config(state=tk.NORMAL)
         self.statusLabel.config(text='就绪', foreground='gray')
 
     def refreshBlockerStatus(self):
-        self.statusLabel.config(text='正在检测...', foreground='blue')
+        if not self.isRunningBlackout:
+            self.statusLabel.config(text='正在检测...', foreground='blue')
         self.refreshButton.config(state=tk.DISABLED)
         threading.Thread(target=self.asyncFetchWorker, daemon=True).start()
 
