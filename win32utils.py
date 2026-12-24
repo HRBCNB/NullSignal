@@ -6,7 +6,6 @@ copyright:  Copyright (c) 2026 IYATT-yx.
             Licensed under the MIT License. See LICENSE file in the project root for full license information.
 """
 import os
-import re
 import subprocess
 import ctypes
 import threading
@@ -40,18 +39,7 @@ def verifyDriverFiles():
 
 def getVirtualAdapterIds():
     '''获取随附驱动对应的设备实例 ID。'''
-    result = subprocess.run(
-        ['pnputil', '/enum-devices', '/connected', '/deviceid', 'usbmmidd'],
-        capture_output=True,
-        text=True,
-        encoding='oem',
-        errors='replace',
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        timeout=15,
-    )
-    if result.returncode:
-        raise RuntimeError(f'查询虚拟显示驱动失败（{result.returncode}）。\n{result.stderr.strip()}')
-    return set(re.findall(r'(?:root|swd)\\[^\\\s]+\\\S+', result.stdout.casefold()))
+    return displayconfig.presentDisplayAdapters('usbmmidd')
 
 def runDriverCommand(*args):
     drvDir = getDriverDir()

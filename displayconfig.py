@@ -23,6 +23,10 @@ VIRTUAL_RESOLUTION = (1920, 1080)
 INTERNAL_OUTPUTS = {6, 11, 13, 0x80000000}  # LVDS, eDP, embedded UDI, internal
 ERROR_INSUFFICIENT_BUFFER = 122
 RETRYABLE_DISPLAY_ERRORS = {31, 1610}
+DISPLAY_CLASS_GUID = '{4d36e968-e325-11ce-bfc1-08002be10318}'
+CM_GETIDLIST_FILTER_PRESENT = 0x100
+CM_GETIDLIST_FILTER_CLASS = 0x200
+CR_BUFFER_SMALL = 0x1A
 
 
 class LUID(ctypes.Structure):
@@ -124,6 +128,35 @@ def isInternal(path):
     return path.target.outputTechnology in INTERNAL_OUTPUTS
 
 
+def deviceHardwareIds(instance):
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, 'SYSTEM\\CurrentControlSet\\Enum\\' + instance) as key:
+            ids, kind = winreg.QueryValueEx(key, 'HardwareID')
+            return {device.casefold() for device in ids} if kind == winreg.REG_MULTI_SZ else set()
+    except FileNotFoundError:
+        return set()
+
+
+def presentDisplayAdapters(hardwareId):
+    flags = CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_FILTER_CLASS
+    for _ in range(5):
+        length = wintypes.ULONG()
+        result = cfgmgr.CM_Get_Device_ID_List_SizeW(ctypes.byref(length), DISPLAY_CLASS_GUID, flags)
+        if result:
+            break
+        buffer = ctypes.create_unicode_buffer(length.value)
+        result = cfgmgr.CM_Get_Device_ID_ListW(DISPLAY_CLASS_GUID, buffer, length.value, flags)
+        if result == 0:
+            return {
+                instance.casefold()
+                for instance in buffer[:].split('\0')
+                if instance and hardwareId.casefold() in deviceHardwareIds(instance)
+            }
+        if result != CR_BUFFER_SMALL:
+            break
+    raise RuntimeError(f'查询显示适配器失败（Configuration Manager 0x{result:02X}）。')
+
+
 def adapterInstanceId(path):
     # Hybrid graphics can report the rendering GPU and HDMI even for an IDD monitor.
     target = TargetName(kind=2, size=ctypes.sizeof(TargetName),
@@ -144,9 +177,7 @@ def isGameViewer(path):
     if not adapter:
         return False
     try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, 'SYSTEM\\CurrentControlSet\\Enum\\' + adapter) as key:
-            ids, _ = winreg.QueryValueEx(key, 'HardwareID')
-            return any(device.casefold() == r'root\gamevieweridddriver' for device in ids)
+        return r'root\gamevieweridddriver' in deviceHardwareIds(adapter)
     except OSError:
         return False
 
